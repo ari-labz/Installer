@@ -37,7 +37,10 @@ const COMPONENTS = {
         // Releases before 0.8.3 were tagged with the prefix; later ones are plain v<ver>. The zip names keep the prefix.
         tagPrefixes:  ["ARI_Server_v", "v"],
         shortcutName: "A.R.I",
-        macApp:       "/Applications/A.R.I.app",
+        // Middle dots, not full stops: Finder can't hide ".app" when the name before it has full stops in it, so
+        // "A.R.I.app" showed with its extension. Installs before this one used that name; they're cleaned up.
+        macApp:       "/Applications/A·R·I.app",
+        legacyMacApps: ["/Applications/A.R.I.app"],
         winLauncher:  "ari-launch.cmd",
         startLabel:   "Starting server…",
         // The A·R·I Console (the window that runs and shows the server) bundled inside the version dir.
@@ -469,13 +472,36 @@ async function addShortcut(c, versionDir, options = {}) {
 
 // macOS: copy the component's app into /Applications. The server's console reads current.txt at
 // launch, so placing it once is enough. Writing to /Applications needs a single admin authorization.
+const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
 function placeMacApp(c, versionDir) {
     const bundled = c.findApp(versionDir)
     if (!bundled) return Promise.resolve()   // nothing to place in this build
     return new Promise(resolve => {
-        const shell = `rm -rf '${c.macApp}' && cp -R '${bundled}' '${c.macApp}'`
-        const osa   = `do shell script "${shell.replace(/"/g, '\\"')}" with administrator privileges`
-        execFile("osascript", ["-e", osa], () => resolve())
+        // Touching and registering the copy makes Finder and the Dock show its own icon straight away instead of a
+        // cached generic one.
+        const legacy = (c.legacyMacApps ?? []).map(a => `rm -rf '${a}' && `).join("")
+        const shell  = `${legacy}rm -rf '${c.macApp}' && cp -R '${bundled}' '${c.macApp}' && touch '${c.macApp}' && '${LSREGISTER}' -f '${c.macApp}'`
+        const osa    = `do shell script "${shell.replace(/"/g, '\\"')}" with administrator privileges`
+        execFile("osascript", ["-e", osa], () => { moveMacDockTiles(c); resolve() })
+    })
+}
+
+// A Dock tile that still points at an older install's name is pointed at the new one, so it doesn't turn into a "?".
+function moveMacDockTiles(c) {
+    if (!c.legacyMacApps?.length) return
+    execFile("defaults", ["export", "com.apple.dock", "-"], (err, xml) => {
+        if (err || !xml) return
+        const fileUrl = a => "file://" + encodeURI(a) + "/"
+        let moved = xml
+        for (const old of c.legacyMacApps)
+            moved = moved.split(fileUrl(old)).join(fileUrl(c.macApp)).split(`<string>${old}</string>`).join(`<string>${c.macApp}</string>`)
+        if (moved === xml) return
+        const child = execFile("defaults", ["import", "com.apple.dock", "-"], e => {
+            if (e) logInstaller(`[dock ${c.id}] couldn't move the old tile: ${e.message}`)
+            else execFile("killall", ["Dock"], () => {})
+        })
+        child.stdin.end(moved)
     })
 }
 
@@ -525,6 +551,11 @@ function addMacDesktopAlias(c) {
     return new Promise(resolve => {
         const link = path.join(os.homedir(), "Desktop", path.basename(c.macApp))
         try { fs.rmSync(link, { recursive: true, force: true }) } catch {}
+        // An alias left by an install under the old name points at an app that's gone.
+        for (const old of c.legacyMacApps ?? []) {
+            const oldLink = path.join(os.homedir(), "Desktop", path.basename(old))
+            try { if (fs.lstatSync(oldLink).isSymbolicLink()) fs.rmSync(oldLink, { force: true }) } catch {}
+        }
         try { fs.symlinkSync(c.macApp, link) } catch (e) { logInstaller(`[desktop-alias ${c.id}] ${e.message}`) }
         resolve()
     })
