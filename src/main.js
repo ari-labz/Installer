@@ -78,6 +78,8 @@ const COMPONENTS = {
         label:        "Desktop",
         repo:         "A.R.I-Desktop",
         prefix:       "ARI_Desktop_v",
+        // Releases up to 0.5.0 were tagged with the prefix; later ones are plain v<ver>. The zip names keep the prefix.
+        tagPrefixes:  ["ARI_Desktop_v", "v"],
         shortcutName: "A.R.I Desktop",
         macApp:       "/Applications/A.R.I Desktop.app",
         winLauncher:  "ari-desktop-launch.cmd",
@@ -121,6 +123,10 @@ const verFromTag  = (c, tag) => tag.slice(tagPrefixOf(c, tag).length)
 let win
 
 app.whenReady().then(() => {
+    // The server finds the Installer through this file when it updates itself (see autoUpdate below).
+    try { fs.writeFileSync(path.join(baseDir, "installer-path.txt"), process.execPath, "utf8") } catch {}
+    if (process.argv.includes("--auto-update")) return autoUpdate()
+
     win = new BrowserWindow({
         width: 460,
         height: 500,
@@ -322,6 +328,66 @@ function launch(c, versionDir) {
     else spawn(exe, [], opts).unref()
 }
 
+// ── Headless auto-update ────────────────────────────────────────────────────────
+// The server starts this with `--auto-update server --after-pid <pid> [--after-pid <pid>]` once it has been idle and then
+// shuts itself down. No window: download the newest stable release next to the running one, wait for the old processes
+// to exit, switch current.txt over and start the new version. Any failure leaves the installed version as it was.
+
+async function autoUpdate() {
+    const arg  = name => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : null }
+    const pids = process.argv.flatMap((a, i) => a === "--after-pid" ? [Number(process.argv[i + 1])] : []).filter(Boolean)
+    const log  = line => logInstaller(`[auto-update] ${new Date().toISOString()} ${line}`)
+    let c
+    try {
+        c = component(arg("--auto-update") || "server")
+        const installed = installedVersion(c)
+        const token = (fs.existsSync(tokenFile) && fs.readFileSync(tokenFile, "utf8").trim()) || process.env.GITHUB_TOKEN?.trim() || null
+        const releases = await ghJson(token, `/repos/${OWNER}/${c.repo}/releases?per_page=30`)
+        const newest = (Array.isArray(releases) ? releases : [])
+            .filter(r => !r.draft && !r.prerelease && tagPrefixOf(c, r.tag_name))
+            .sort((a, b) => compareVersions(verFromTag(c, b.tag_name), verFromTag(c, a.tag_name)))[0]
+        if (!newest) throw new Error("no stable release found")
+        const ver = verFromTag(c, newest.tag_name)
+        if (installed && compareVersions(ver, installed) <= 0) { log(`already on ${installed}`); await relaunch(c, installed, pids, log); return }
+
+        const asset = newest.assets.find(a => a.name === getAssetName(c, ver))
+        if (!asset) throw new Error(`release ${ver} has no ${getAssetName(c, ver)}`)
+        log(`${installed ?? "nothing"} → ${ver}: downloading`)
+        const zipPath    = path.join(os.tmpdir(), asset.name)
+        const versionDir = path.join(c.dir, ver)
+        fs.mkdirSync(versionDir, { recursive: true })
+        await downloadAsset(c, token, asset.id, zipPath, () => {})
+        await extract(zipPath, versionDir)
+        fs.rmSync(zipPath, { force: true })
+        if (process.platform !== "win32") setExecutableBit(versionDir)
+
+        await waitForExit(pids)
+        fs.writeFileSync(c.currentFile, ver, "utf8")
+        cleanOldVersions(c, ver)
+        log(`installed ${ver}`)
+        await relaunch(c, ver, [], log)
+    } catch (e) {
+        log(`failed: ${e.message}`)
+        // The server already shut down to make way for the update, so bring the old version back.
+        if (c) { const v = installedVersion(c); if (v) await relaunch(c, v, pids, log) }
+    } finally {
+        app.quit()
+    }
+}
+
+async function relaunch(c, version, pids, log) {
+    await waitForExit(pids)
+    // On a Mac the /Applications copy of the Console reads current.txt, so it starts whichever version is current.
+    if (process.platform === "darwin" && c.macApp && fs.existsSync(c.macApp)) spawn("open", [c.macApp], { detached: true }).unref()
+    else try { launch(c, path.join(c.dir, version)) } catch (e) { log(`couldn't start ${version}: ${e.message}`) }
+}
+
+// Waits (up to two minutes) until none of the given processes is running.
+async function waitForExit(pids) {
+    const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+    for (let i = 0; i < 240 && pids.some(alive); i++) await new Promise(r => setTimeout(r, 500))
+}
+
 // ── Helpers: GitHub ─────────────────────────────────────────────────────────────
 
 function ghHeaders(token, accept) {
@@ -460,7 +526,8 @@ async function addShortcut(c, versionDir, options = {}) {
     if (process.platform === "darwin") {
         // The Desktop alias and Dock entry both point at the /Applications app, so make sure it is
         // placed whenever any of the three mac options is selected.
-        if (options.addShortcut || options.addDesktop || options.addDock) await placeMacApp(c, versionDir)
+        // addMacDock replaces the app's old tiles itself, so they're only moved when it isn't run.
+        if (options.addShortcut || options.addDesktop || options.addDock) await placeMacApp(c, versionDir, !options.addDock)
         if (options.addDesktop) await addMacDesktopAlias(c)
         if (options.addDock)    await addMacDock(c)
     } else if (process.platform === "win32") {
@@ -474,7 +541,7 @@ async function addShortcut(c, versionDir, options = {}) {
 // launch, so placing it once is enough. Writing to /Applications needs a single admin authorization.
 const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-function placeMacApp(c, versionDir) {
+function placeMacApp(c, versionDir, moveDockTiles = true) {
     const bundled = c.findApp(versionDir)
     if (!bundled) return Promise.resolve()   // nothing to place in this build
     return new Promise(resolve => {
@@ -483,19 +550,21 @@ function placeMacApp(c, versionDir) {
         const legacy = (c.legacyMacApps ?? []).map(a => `rm -rf '${a}' && `).join("")
         const shell  = `${legacy}rm -rf '${c.macApp}' && cp -R '${bundled}' '${c.macApp}' && touch '${c.macApp}' && '${LSREGISTER}' -f '${c.macApp}'`
         const osa    = `do shell script "${shell.replace(/"/g, '\\"')}" with administrator privileges`
-        execFile("osascript", ["-e", osa], () => { moveMacDockTiles(c); resolve() })
+        execFile("osascript", ["-e", osa], () => { if (moveDockTiles) moveMacDockTiles(c); resolve() })
     })
 }
+
+// How the Dock writes an app's location when it saves a tile itself.
+const dockFileUrl = a => "file://" + encodeURI(a) + "/"
 
 // A Dock tile that still points at an older install's name is pointed at the new one, so it doesn't turn into a "?".
 function moveMacDockTiles(c) {
     if (!c.legacyMacApps?.length) return
     execFile("defaults", ["export", "com.apple.dock", "-"], (err, xml) => {
         if (err || !xml) return
-        const fileUrl = a => "file://" + encodeURI(a) + "/"
         let moved = xml
         for (const old of c.legacyMacApps)
-            moved = moved.split(fileUrl(old)).join(fileUrl(c.macApp)).split(`<string>${old}</string>`).join(`<string>${c.macApp}</string>`)
+            moved = moved.split(dockFileUrl(old)).join(dockFileUrl(c.macApp)).split(`<string>${old}</string>`).join(`<string>${c.macApp}</string>`)
         if (moved === xml) return
         const child = execFile("defaults", ["import", "com.apple.dock", "-"], e => {
             if (e) logInstaller(`[dock ${c.id}] couldn't move the old tile: ${e.message}`)
@@ -561,15 +630,55 @@ function addMacDesktopAlias(c) {
     })
 }
 
-// macOS: add the /Applications app to the Dock (persistent-apps) and restart the Dock so it shows.
+// macOS: add the /Applications app to the Dock (persistent-apps) and restart the Dock so it shows. Any tile the Dock already has for
+// the app is taken off first, so there's only ever one: one from an earlier install (each install used to add another), one under an
+// older install's name, or one kept from the copy in a version folder, which turns into a "?" when a newer version deletes that folder.
 function addMacDock(c) {
+    const tile = `<dict><key>tile-data</key><dict><key>file-data</key><dict>` +
+                 `<key>_CFURLString</key><string>${c.macApp}</string>` +
+                 `<key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>`
     return new Promise(resolve => {
-        const tile = `<dict><key>tile-data</key><dict><key>file-data</key><dict>` +
-                     `<key>_CFURLString</key><string>${c.macApp}</string>` +
-                     `<key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>`
-        execFile("defaults", ["write", "com.apple.dock", "persistent-apps", "-array-add", tile], err => {
+        const restart = err => {
             if (err) { logInstaller(`[dock ${c.id}] ${err.message}`); return resolve() }
             execFile("killall", ["Dock"], () => resolve())
+        }
+        const append = () => execFile("defaults", ["write", "com.apple.dock", "persistent-apps", "-array-add", tile], restart)
+        execFile("defaults", ["read", path.join(c.macApp, "Contents", "Info"), "CFBundleIdentifier"], (idErr, id) => {
+            execFile("defaults", ["export", "com.apple.dock", "-"], (err, xml) => {
+                const apps = err || !xml ? null : dockPersistentApps(xml)
+                if (!apps) return append()   // no Dock layout to read (a new account's Dock): just add the tile
+                const kept = apps.tiles.filter(t => !isMacDockTileOf(c, idErr ? "" : id.trim(), t))
+                const updated = xml.slice(0, apps.start) + [...kept, tile].map(t => `\n\t\t${t}`).join("") + "\n\t" + xml.slice(apps.end)
+                const child = execFile("defaults", ["import", "com.apple.dock", "-"], restart)
+                child.stdin.end(updated)
+            })
         })
     })
+}
+
+// The Dock's persistent-apps array in an exported com.apple.dock plist: each tile (a top-level <dict>) as text, and where the array's
+// contents start and end. Null when the array is missing or empty.
+function dockPersistentApps(xml) {
+    const open = /<key>persistent-apps<\/key>\s*<array>/.exec(xml)
+    if (!open) return null
+    const start = open.index + open[0].length
+    const tiles = [], tag = /<(\/?)(dict|array)(\/?)>/g
+    let depth = 0, from = -1
+    tag.lastIndex = start
+    for (let m; (m = tag.exec(xml)); ) {
+        if (m[3]) { if (depth === 0) tiles.push(m[0]); continue }   // an empty <dict/> or <array/>
+        if (!m[1]) { if (depth++ === 0) from = m.index; continue }
+        if (depth === 0) return { start, end: m.index, tiles }      // the array's own </array>
+        if (--depth === 0) tiles.push(xml.slice(from, tag.lastIndex))
+    }
+    return null
+}
+
+// A Dock tile for this component's app wherever its copy is: the same bundle id, or the /Applications path under its name or an older one.
+function isMacDockTileOf(c, bundleId, tile) {
+    if (bundleId) {
+        const id = bundleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        if (new RegExp(`<key>bundle-identifier</key>\\s*<string>${id}</string>`).test(tile)) return true
+    }
+    return [c.macApp, ...(c.legacyMacApps ?? [])].some(a => tile.includes(`<string>${a}</string>`) || tile.includes(`<string>${dockFileUrl(a)}</string>`))
 }

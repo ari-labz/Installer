@@ -1,3 +1,6 @@
-Fix: the installer now lists every server release.
+The installer lists every Desktop release, and keeps your Dock tidy.
 
-- Server releases from 0.8.3 onward (0.9.0, 0.9.1 and the rest) were missing from the list because they are tagged `v<ver>` rather than `ARI_Server_v<ver>`. Both are accepted now.
+- Desktop releases from 0.6.0 onward were missing from the list because they are tagged `v<ver>`. Both kinds of tag are accepted now.
+- The server app installs as `A·R·I.app`, so Finder shows its name without `.app`, and its icon refreshes straight away.
+- Mac: adding ARI to the Dock replaces an older ARI tile instead of adding a second one.
+- The installer can update ARI without opening a window (`--auto-update server`).
